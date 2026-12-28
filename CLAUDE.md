@@ -2,45 +2,46 @@
 
 Static site, no build step, deployed to GitHub Pages. `index.html` is the portfolio. `lab/NNN-slug.html` holds 170+ self-contained Lab pages. Client-site snapshots sit in the domain-named folders (`nss1.org/`, `cmcrealty.com/`, ...).
 
-## Commands
-IMPORTANT: run Playwright from `C:/Users/Z/Documents/GitHub/Master_List`, with a capital H. The lowercase `Github` path loads Playwright twice, and it finds 0 tests ("did not expect test.describe()"). Start with `cd "C:/Users/Z/Documents/GitHub/Master_List" && ...`.
+## Use agent-cli first
+`./bin/agent-cli` (PowerShell: `bin\agent-cli.cmd`) answers in one call what would take many reads. Run it alone for the list. For Lab pages:
 
-- `npm run serve`: static server at http://localhost:4173 (Playwright starts it automatically).
-- `npx playwright test tests/lab/NNN-slug.spec.ts --workers=1`: one page's spec (desktop and mobile).
-- `npx playwright test tests/site/lab-smoke.spec.ts -g "Lab NNN " --workers=1`: shared smoke checks for one page.
-- `npx playwright test --list`: test count without running anything.
-- `npm run thumbs -- NNN`: screenshot `lab/thumbs/NNN.jpg`. The server must already be running.
-- `npm run build:data`: regenerates `data/projects.js` and `sitemap.xml` from `data/work.json` and `lab/_meta/*.json`. Never hand-edit the generated files.
+- `lab next <idea>`: next free number, categories, closest existing pages
+- `lab new NNN-slug --title= --category= --brief= [--seed]`: page, spec and meta that already meet the contract
+- `lab read NNN`: brief, claims and page without its CSS, with line numbers
+- `lab check NNN`: contract, test counting, flake patterns, stale build data. Changes nothing. `lab check all` takes 2 s
+- `lab eval NNN "<js>"`: run the page's own code without a browser, next to the spec's oracle
+- `lab verify NNN [--repeat=5]`: smoke and repeated spec, one worker, pass counts
 
-## Local limits
-- This machine runs out of memory on big runs. Always pass `--workers=1`, run only the specs you touched, and use 5 or fewer parallel agents.
-- Leave the full suite (2000+ tests, ~27 min) to CI. It shards it 4 ways.
+## Running Playwright
+IMPORTANT: use the capital-H path, `C:/Users/Z/Documents/GitHub/Master_List`. From lowercase `Github`, Playwright loads twice and finds 0 tests ("did not expect test.describe()"). `lab verify` handles this; for a direct `npx playwright test ...`, start with `cd "C:/Users/Z/Documents/GitHub/Master_List" && ...`.
+
+- This machine runs out of memory on big runs. Always pass `--workers=1`, run only the specs you touched, and use 5 or fewer parallel agents. Leave the full suite (3,600+ tests) to CI, which shards it 4 ways.
+- `npm run serve`: http://localhost:4173 (Playwright starts it itself). `npm run thumbs -- NNN` needs it running, and writes `lab/thumbs/NNN.jpg`.
+- `npm run build:data` regenerates `data/projects.js` and `sitemap.xml` from `data/work.json` and `lab/_meta/*.json`. Never hand-edit those two.
 
 ## Lab page contract
-- One self-contained HTML file with inline CSS and JS. No external requests (not even fonts or CDNs); the smoke suite fails on any.
-- Needs `<html lang="en">`, a `<title>`, a `meta name="description"`, and `<a href="../index.html#lab" data-testid="back-link">`.
-- No horizontal scroll at Pixel 7 width, including when letter-spacing is widened.
-- Use `data-testid` hooks, and a `window.__name` object that exposes the pure logic for specs to check against an independent oracle.
-- Honour `?seed=` for anything random (thumbs use `?seed=7`), so screenshots and tests are deterministic.
-- Metadata goes in `lab/_meta/NNN.json` (id, slug, file, title, category, tags, description, prompt, qa{methodology, risks, playwright, coverage}, a11y). `build:data` throws if a field is missing.
-- Numbering is sequential. The next batch starts after the highest `lab/_meta/NNN.json`. Other agents may be adding pages at the same time, so claim your numbers first and don't touch pages you didn't create.
+- One HTML file with inline CSS and JS, and no external requests (no fonts, CDNs, analytics or remote images). Plain links to sources are fine.
+- No horizontal scroll at Pixel 7 width (412 px), even with letter-spacing widened by .05em. Tap targets are at least 24 px.
+- `data-testid` hooks, and a `window.__name` object that exposes the pure logic, so the spec can check it against an independent oracle.
+- Honour `?seed=` for anything random (thumbs use `?seed=7`).
+- Other agents may be adding pages at the same time. Claim your numbers first and don't touch pages you didn't create.
 
 ## Spec rules (CI enforces these)
-- `build-data.mjs` counts tests by regex. Only a line that begins with `test('...` counts, and a skip counts only as `test.skip(isMobile, ...)`. Tests generated in a loop, or other skip forms, make the homepage count wrong, and the CI `checks` job fails. Write each `test(` out literally.
-- CI sets `failOnFlakyTests`, so a test that passes only on retry still fails the deploy. Treat a flake as a real bug in the page. See the `fix-flaky-test` skill.
-- CI runs on Linux, whose fonts are wider than Windows fonts. Before calling layout done, check tight rows, tap targets (24 px minimum) and text measure with `font-family: Verdana` and then `"Courier New"` forced.
+- `build-data.mjs` counts tests by regex, and CI compares that with Playwright's count. Write every test as its own line starting `test('...`, never in a loop. The only skip that is counted is `test.skip(isMobile, ...)`.
+- `failOnFlakyTests` is on in CI, so a pass on retry still blocks the deploy. A flake is a bug, usually in the page. Never hide one with retries, longer timeouts, `waitForTimeout` or `test.skip`.
 
-## Known flake causes (all were page bugs)
-1. State changed from a `<dialog>` `close` event, which fires as a later task. Do the work in the form's `submit` handler instead.
-2. Focus left on a button that was just hidden. Move focus explicitly when an overlay hides.
-3. Debounced autosave showed "Saved" before the write landed. Show pending status and flush on `pagehide`/`visibilitychange`.
+## Known flake causes (all happened here)
+1. State changed in a `<dialog>`'s `close` event, which fires as a later task. Do the work in the form's `submit` handler.
+2. Focus left on a button that was just hidden, so keys go to the wrong place. Move focus explicitly when an overlay or button hides.
+3. Debounced autosave said "Saved" before the write landed. Show pending until it lands, and flush on `pagehide`/`visibilitychange`.
+4. Linux fonts are wider than Windows fonts, so tight rows wrap or overflow only in CI. Fix the layout (`flex: none`, `min-width`, wrapping). Check with `font-family: Verdana`, then `"Courier New"`, forced.
+5. Test-side races: `expect(await x.textContent())`, real timers, animations. Use `await expect(locator)...` and `page.clock`, and wait for what the user would see.
 
-## Verify before you say "done"
-1. Run the page's spec and its smoke tests with `--workers=1`, from the capital-H path. Both must pass on desktop and mobile.
-2. For a new or changed spec, prove it isn't flaky with `--repeat-each=5` (or 10).
-3. Run `npm run build:data`, then `git status` to check that `data/projects.js` and `sitemap.xml` changed only as expected. CI fails if either one is stale.
-4. Show the evidence (the command and its pass counts), not just a claim.
+## Before you say "done"
+`lab check NNN` and `lab verify NNN` both pass, on desktop and mobile. `npm run build:data`, then `git status` shows only the changes you expect (CI fails if either file is stale). Show the pass counts, not just a claim.
 
 ## Git
 - Pushing to `master` deploys the live site. Never push without the user's explicit OK. Never force-push.
 - Commit only when asked. Keep a batch to one commit that lists its pages.
+
+**New or changed skill, command or agent:** run the `tune-skill` skill before calling it done: baseline, improve, rerun, blind quality check, log the numbers.

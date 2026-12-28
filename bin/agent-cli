@@ -1,0 +1,274 @@
+#!/usr/bin/env node
+'use strict';
+/*
+ * agent-cli: one call for the lookups an agent would otherwise make with many.
+ *
+ *   ./bin/agent-cli                 list commands   (Windows: bin\agent-cli.cmd)
+ *   ./bin/agent-cli assist <task>   only the context that task needs
+ *
+ * This file and lib/tune.cjs are the same in every repo that has them. Commands
+ * that belong to one repo go in lib/project.cjs; notes for `assist` go in
+ * skills/*.md. Node built-ins only.
+ */
+const fs = require('fs');
+const path = require('path');
+const cp = require('child_process');
+
+const ROOT = path.resolve(__dirname, '..');
+const NOTES = path.join(__dirname, 'skills');
+class CliError extends Error {}
+const COMMANDS = {};
+const cmd = (name, summary, usage, fn) => { COMMANDS[name] = { summary, usage, fn }; };
+const pad = (s, n) => String(s).padEnd(n);
+const rel = (p) => path.relative(ROOT, path.resolve(ROOT, p)).split(path.sep).join('/');
+const cut = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
+
+function sh(bin, args, opts = {}) {
+  const r = cp.spawnSync(bin, args, { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 28, ...opts });
+  return { ok: r.status === 0, code: r.status, out: (r.stdout || '').replace(/\s+$/, ''), err: (r.stderr || (r.error && r.error.message) || '').trim() };
+}
+const git = (...a) => sh('git', a);
+let FILES;
+// Tracked and new files, with vendored, built and binary ones left out.
+const NOISE = /(^|\/)(node_modules|dist|build|out|coverage|vendor|\.next|\.godot|__pycache__)\//;
+const BINARY = /\.(png|jpe?g|gif|webp|ico|svg|mp[34]|wav|ogg|webm|mov|glb|gltf|fbx|blend|ttf|otf|woff2?|eot|pdf|zip|gz|exe|dll|wasm|psd|aseprite|map|lock|import|uid|meta)$/i;
+function files() {
+  if (!FILES) FILES = git('ls-files', '-co', '--exclude-standard').out.split('\n').filter((f) => f && !NOISE.test(f) && fs.existsSync(path.join(ROOT, f)));
+  return FILES;
+}
+const texts = () => files().filter((f) => !BINARY.test(f) && !/(^|\/)(package-lock\.json|.*\.min\.(js|css))$/.test(f));
+function read(f) {
+  const p = path.resolve(ROOT, f);
+  if (!fs.existsSync(p)) throw new CliError(`no such file: ${f}`);
+  return fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
+}
+function frontmatter(text) {
+  const m = text.match(/^---\n([\s\S]*?)\n---\n?/);
+  const meta = {};
+  if (!m) return { meta, body: text };
+  let key = null;
+  for (const line of m[1].split('\n')) {
+    const kv = line.match(/^([\w-]+):\s*(.*)$/);
+    const li = line.match(/^\s+-\s+(.*)$/);
+    if (kv) { key = kv[1]; meta[key] = kv[2].replace(/^["']|["']$/g, ''); }
+    else if (li && key) meta[key] = [].concat(meta[key] || [], li[1].replace(/^["']|["']$/g, '')).filter(Boolean);
+  }
+  return { meta, body: text.slice(m[0].length) };
+}
+function sectionOf(rows, line) {
+  let hit = null;
+  for (const r of rows) { if (r.line > line) break; if (r.end >= line) hit = r; }
+  return hit;
+}
+
+// Headings in prose, declarations in code: name, first line, last line.
+function outline(f, text = read(f)) {
+  const lines = text.split('\n');
+  const rows = [];
+  const add = (i, level, name) => rows.push({ line: i + 1, level, name: name.trim() });
+  if (/\.(md|markdown|txt)$/i.test(f)) {
+    let fence = false;
+    lines.forEach((l, i) => { if (/^\s*(```|~~~)/.test(l)) fence = !fence; const m = !fence && l.match(/^(#{1,6})\s+(.+?)\s*#*$/); if (m) add(i, m[1].length, m[2]); });
+  } else {
+    const SKIP = /^(if|for|while|switch|catch|return|else|do|with|function)$/;
+    const pats = [
+      /^(\s*)(?:export\s+)?(?:default\s+)?(?:async\s+)?function\*?\s+([\w$]+)/,
+      /^(\s*)(?:export\s+)?(?:abstract\s+)?(?:static\s+|public\s+|private\s+|internal\s+|sealed\s+|partial\s+)*(?:class|interface|enum|struct|record)\s+([\w$]+)/,
+      /^(\s*)(?:export\s+)?(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\s*)?(?:function|\([^)]*\)\s*=>|[\w$]+\s*=>)/,
+      /^(\s*)(?:async\s+)?def\s+(\w+)/, /^(\s*)(?:static\s+)?func\s+(\w+)/, /^(\s*)local\s+function\s+([\w.:]+)/, /^(\s*)function\s+([\w.:]+)/,
+      /^(\s*)export\s+(?:const|let|type)\s+([\w$]+)/, /^()([A-Z][A-Z0-9_]{2,})\s*=/, /^()const\s+([A-Z][A-Z0-9_]{2,})\s*=/,
+      /^(\s{2,})(?:static\s+|async\s+|get\s+|set\s+|public\s+|private\s+|protected\s+|override\s+)*([\w$]+)\s*\([^;]*\)\s*(?::\s*[\w<>[\]| ]+)?\s*\{\s*$/,
+    ];
+    lines.forEach((l, i) => {
+      if (l.length > 400) return;
+      const sec = l.match(/^\s*(?:\/\/|\/\*|#|--|<!--)\s*[-=*]{3,}\s*(.*?[A-Za-z].*?)\s*[-=*]*\s*(?:\*\/|-->)?$/);
+      if (sec) { add(i, 1, '§ ' + sec[1]); return; }
+      for (const p of pats) { const m = l.match(p); if (m && !SKIP.test(m[2])) { add(i, 2 + Math.floor(m[1].replace(/\t/g, '  ').length / 2), m[2]); return; } }
+    });
+  }
+  rows.forEach((r, i) => { const next = rows.slice(i + 1).find((x) => x.level <= r.level); r.end = next ? next.line - 1 : lines.length; });
+  return rows;
+}
+
+// ---------------------------------------------------------------- commands
+cmd('status', 'branch, ahead/behind, changed files, last commits, open PRs', 'status [--fetch] [--json]', (_, f) => {
+  if (f.fetch) git('fetch', '-q', 'origin');
+  const main = (git('symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD').out || 'origin/main').trim();
+  const [behind, ahead] = (git('rev-list', '--left-right', '--count', `${main}...HEAD`).out || '? ?').split(/\s+/);
+  const changed = git('status', '--porcelain').out.split('\n').filter(Boolean);
+  const pr = sh('gh', ['pr', 'list', '--limit', '15', '--json', 'number,title,headRefName']);
+  let prs = null;
+  if (pr.ok) { try { prs = JSON.parse(pr.out); } catch { /* not JSON */ } }
+  const d = { branch: git('branch', '--show-current').out, base: main, ahead, behind, changed, log: git('log', '-5', '--format=%h %cs %s').out.split('\n'), prs };
+  return { data: d, text: [`branch=${d.branch} base=${main} ahead=${ahead} behind=${behind} changed=${changed.length}`, ...changed.slice(0, 15).map((c) => '  ' + c), ...d.log.map((l) => cut(l, 110)), prs ? `open_prs=${prs.length}` : 'open_prs=? (gh not available)', ...(prs || []).map((p) => `  #${p.number} ${p.headRefName} ${cut(p.title, 70)}`)].join('\n') };
+});
+
+cmd('map', 'what this repo is: folders, file types, how to run and check it, every doc with its title', 'map [folder] [--json]', (p) => {
+  const under = p[0] ? p[0].replace(/\/$/, '') + '/' : '';
+  const list = files().filter((f) => f.startsWith(under));
+  const count = (key) => Object.entries(list.reduce((a, f) => { const k = key(f); a[k] = (a[k] || 0) + 1; return a; }, {})).sort((a, b) => b[1] - a[1]);
+  const dirs = count((f) => { const r = f.slice(under.length).split('/'); return r.length > 1 ? under + r[0] + '/' : '(top)'; });
+  const types = count((f) => path.extname(f) || '(none)').slice(0, 8);
+  const docs = list.filter((f) => /\.md$/i.test(f) && !/^(\.claude|bin)\//.test(f)).sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
+  const title = (f) => (read(f).match(/^#\s+(.+)$/m) || [])[1] || '';
+  const d = { dirs, types, runs: checks(), docs: docs.map((f) => ({ file: f, title: cut(title(f), 70), lines: read(f).split('\n').length })) };
+  return { data: d, text: ['folders: ' + dirs.slice(0, 14).map(([k, n]) => `${k} ${n}`).join('  '), 'types: ' + types.map(([k, n]) => `${k} ${n}`).join('  '), 'run: ' + (Object.entries(d.runs).map(([k, v]) => `${k} = ${v.join(' ')}`).join(' | ') || '(nothing to run)'), ...d.docs.slice(0, 25).map((x) => `${pad(x.file, 44)}${pad(x.lines, 6)}${x.title}`), ...(d.docs.length > 25 ? [`(+${d.docs.length - 25} more docs; map <folder>)`] : [])].join('\n') };
+});
+
+cmd('find', 'search the repo; each hit is tagged with the function or heading it sits in', 'find <regex> [--in path-part] [--limit 40] [--json]', (p, f) => {
+  if (!p[0]) throw new CliError('usage: find <regex> [--in path-part]');
+  let re; try { re = new RegExp(p.join(' '), 'i'); } catch (e) { throw new CliError('bad regex: ' + e.message); }
+  const lim = Number(f.limit) || 40;
+  const hits = [];
+  let total = 0;
+  for (const file of texts()) {
+    if (f.in && !file.includes(f.in)) continue;
+    let t; try { t = read(file); } catch { continue; }
+    if (!re.test(t)) continue;
+    const rows = outline(file, t);
+    t.split('\n').forEach((l, i) => { if (!re.test(l)) return; total++; if (hits.length < lim) { const s = sectionOf(rows, i + 1); const at = Math.max(0, l.search(re) - 60); hits.push({ file, line: i + 1, in: s ? s.name : '', text: cut(l.slice(at).trim(), 150) }); } });
+  }
+  return { data: { total, hits }, text: [...hits.map((h) => `${h.file}:${h.line}${h.in ? ' [' + cut(h.in, 40) + ']' : ''} ${h.text}`), `hits=${total}${total > hits.length ? ` shown=${hits.length} (narrow with --in, or --limit)` : ''}`].join('\n') };
+});
+
+cmd('outline', 'headings of a doc, or functions and classes of a code file, with line ranges', 'outline <file> [--json]', (p) => {
+  if (!p[0]) throw new CliError('usage: outline <file>');
+  const rows = outline(p[0]);
+  return { data: rows, text: rows.map((r) => `${pad(`${r.line}-${r.end}`, 12)}${'  '.repeat(Math.min(4, r.level - 1))}${cut(r.name, 90)}`).join('\n') || '(no headings or functions found)' };
+});
+
+cmd('show', 'print only the part you need: a heading, a function, or a line range', 'show <file> <heading words | function | 10-40> [--json]', (p) => {
+  if (p.length < 2) throw new CliError('usage: show <file> <name | from-to>');
+  const text = read(p[0]);
+  const want = p.slice(1).join(' ');
+  const span = want.match(/^(\d+)(?:-(\d+))?$/);
+  let from, to;
+  if (span) { from = +span[1]; to = +(span[2] || span[1]); }
+  else {
+    const rows = outline(p[0], text);
+    const w = want.toLowerCase();
+    const hit = rows.find((r) => r.name.toLowerCase() === w) || rows.find((r) => r.name.toLowerCase().includes(w)) || rows.find((r) => w.split(/\s+/).every((x) => r.name.toLowerCase().includes(x)));
+    if (!hit) throw new CliError(`"${want}" is not in ${p[0]}; try: outline ${p[0]}`);
+    from = hit.line; to = hit.end;
+  }
+  const body = text.split('\n').slice(from - 1, to);
+  return { data: { file: rel(p[0]), from, to, text: body.join('\n') }, text: `${rel(p[0])}:${from}-${to}\n${body.join('\n')}` };
+});
+
+cmd('docs', 'find the doc section that answers a question, and print the best one', 'docs <words> [--list] [--json]', (p, f) => {
+  if (!p.length) throw new CliError('usage: docs <words>');
+  const words = p.join(' ').toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2);
+  const found = [];
+  for (const file of files().filter((x) => /\.md$/i.test(x) && !/^(\.claude|bin)\//.test(x))) {
+    const t = read(file);
+    const lines = t.split('\n');
+    const rows = outline(file, t);
+    rows.forEach((r, i) => {
+      const own = lines.slice(r.line, (rows[i + 1] ? rows[i + 1].line - 1 : lines.length)).join('\n').toLowerCase();
+      const head = (path.basename(file) + ' ' + r.name).toLowerCase();
+      let score = 0;
+      for (const w of words) score += (head.includes(w) ? 5 : 0) + Math.min(3, own.split(w).length - 1);
+      const all = words.filter((w) => head.includes(w) || own.includes(w)).length;
+      if (score) found.push({ file, ...r, score: score * (all / words.length) });
+    });
+  }
+  found.sort((a, b) => b.score - a.score || (a.end - a.line) - (b.end - b.line));
+  if (!found.length) return { data: [], text: 'no doc section matches; try: find <word>' };
+  const top = found[0];
+  const more = found.slice(1, 6).map((r) => `  ${r.file}:${r.line}-${r.end} ${cut(r.name, 70)}`);
+  const body = read(top.file).split('\n').slice(top.line - 1, Math.min(top.end, top.line + 60)).join('\n');
+  return { data: found.slice(0, 8), text: f.list ? found.slice(0, 8).map((r) => `${r.file}:${r.line}-${r.end} ${cut(r.name, 70)}`).join('\n') : [`${top.file}:${top.line}-${top.end}`, body, ...(more.length ? ['also:', ...more] : [])].join('\n') };
+});
+
+// How this repo is checked, read from its own files.
+function checks() {
+  const out = {};
+  if (fs.existsSync(path.join(ROOT, 'package.json'))) {
+    let s = {}; try { s = JSON.parse(read('package.json')).scripts || {}; } catch { /* unreadable */ }
+    for (const k of Object.keys(s)) if (/^(test|lint|typecheck|check|build|sim|format)(:|$)/.test(k)) out[k] = ['npm', 'run', k];
+  }
+  for (const f of ['prototype/tests/run.js', 'tests/run.js']) if (!out.test && fs.existsSync(path.join(ROOT, f))) out.test = ['node', f];
+  if (!out.test && ['pytest.ini', 'tests/conftest.py'].some((f) => fs.existsSync(path.join(ROOT, f)))) out.test = ['python', '-m', 'pytest', '-q'];
+  if (fs.existsSync(path.join(__dirname, 'agent-cli.test.js'))) out.cli = ['node', '--test', 'bin/agent-cli.test.js'];
+  return out;
+}
+cmd('check', "run this repo's tests, lint or build and print only what matters", 'check [name ...] [--tail 15] [--json]\n  No name: list what can be run. Full output is saved to a temp file.', (p, f) => {
+  const all = checks();
+  if (!p.length) return { data: all, text: Object.entries(all).map(([k, v]) => `${pad(k, 14)}${v.join(' ')}`).join('\n') || 'nothing to run in this repo' };
+  const rows = p.map((name) => {
+    if (!all[name]) throw new CliError(`no check "${name}"; have: ${Object.keys(all).join(', ') || 'none'}`);
+    const t0 = Date.now();
+    const r = cp.spawnSync(all[name].join(' '), { cwd: ROOT, shell: true, encoding: 'utf8', maxBuffer: 1 << 28 });
+    const log = ((r.stdout || '') + '\n' + (r.stderr || '')).replace(/\x1b\[[0-9;]*m/g, '');
+    const file = path.join(require('os').tmpdir(), `agent-cli-${name.replace(/\W/g, '-')}-${process.pid}.log`);
+    fs.writeFileSync(file, log);
+    const lines = log.split('\n').filter((l) => l.trim());
+    const bad = lines.filter((l) => /\b(fail(ed|ure)?|error|not ok|✗|✘|×)\b/i.test(l) && !/\b0 (fail|error)/i.test(l));
+    const n = Number(f.tail) || 15;
+    return { name, ok: r.status === 0, seconds: Math.round((Date.now() - t0) / 100) / 10, log: file, lines: (r.status === 0 ? lines.slice(-4) : [...new Set([...bad.slice(0, n), ...lines.slice(-6)])]).map((l) => cut(l, 200)) };
+  });
+  if (rows.some((r) => !r.ok)) process.exitCode = 1;
+  return { data: rows, text: rows.map((r) => [`${r.name}: ${r.ok ? 'PASS' : 'FAIL'} in ${r.seconds}s  log=${r.log}`, ...r.lines.map((l) => '  ' + l)].join('\n')).join('\n') };
+});
+
+function notes() {
+  if (!fs.existsSync(NOTES)) return [];
+  return fs.readdirSync(NOTES).filter((x) => /\.md$/.test(x) && x !== 'README.md').map((x) => {
+    const { meta, body } = frontmatter(fs.readFileSync(path.join(NOTES, x), 'utf8').replace(/\r\n/g, '\n'));
+    return { name: x.replace(/\.md$/, ''), keywords: String(meta.keywords || '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean), commands: [].concat(meta.commands || []).filter(Boolean), body: body.trim() };
+  });
+}
+cmd('assist', 'only the context a task needs: matching notes, commands, doc sections', 'assist <task words> [--json]     assist --list', (p, f) => {
+  const all = notes();
+  if (f.list || !p.length) return { data: all.map((n) => n.name), text: all.map((n) => `${pad(n.name, 18)}${n.keywords.join(', ')}`).join('\n') || '(no notes yet in bin/skills/)' };
+  const task = ' ' + p.join(' ').toLowerCase().replace(/[^a-z0-9]+/g, ' ') + ' ';
+  const score = (n) => n.keywords.reduce((a, k) => a + (task.includes(' ' + k + ' ') || task.includes(' ' + k + 's ') ? (k.includes(' ') ? 2 : 1) : 0), 0);
+  const top = all.map((n) => ({ ...n, score: score(n) })).filter((n) => n.score).sort((a, b) => b.score - a.score).slice(0, 2);
+  let doc = '';
+  if (!top.length) doc = COMMANDS.docs.fn(p, { list: true }).text;
+  return { data: { notes: top }, text: [...top.map((n) => `## ${n.name}\n${n.body}${n.commands.length ? '\nrun: ' + n.commands.map((c) => './bin/agent-cli ' + c).join(' | ') : ''}`), ...(doc ? ['doc sections that match (print one with: show <file> <heading>):', doc] : [])].join('\n\n') };
+});
+
+cmd('tune', 'token cost and health of every skill, command and agent here', require('./lib/tune.cjs').HELP, (_, f, raw) => {
+  const r = require('./lib/tune.cjs').run(ROOT, raw);
+  process.exitCode = r.code;
+  return { text: r.text, done: true };
+});
+
+const project = path.join(__dirname, 'lib', 'project.cjs');
+if (fs.existsSync(project)) require(project)({ cmd, sh, git, files, texts, read, rel, pad, cut, outline, frontmatter, CliError, ROOT });
+
+// ---------------------------------------------------------------- main
+const VALUES = new Set(['in', 'limit', 'tail', 'vs']);
+function parse(argv) {
+  const flags = {}, pos = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '-h') flags.help = true;
+    else if (a.startsWith('--')) {
+      const [k, v] = a.slice(2).split(/=(.*)/s);
+      if (v !== undefined) flags[k] = v;
+      else if (VALUES.has(k) && argv[i + 1] !== undefined) flags[k] = argv[++i];
+      else flags[k] = true;
+    } else pos.push(a);
+  }
+  return { flags, pos };
+}
+async function main() {
+  const [name, ...raw] = process.argv.slice(2);
+  const { flags, pos } = parse(raw);
+  if (!name || /^(help|--help|-h)$/.test(name)) {
+    const w = Math.max(...Object.keys(COMMANDS).map((k) => k.length)) + 2;
+    process.stdout.write(['agent-cli <command> [--json] [--help]', ...Object.entries(COMMANDS).map(([k, v]) => `  ${pad(k, w)}${v.summary}`)].join('\n') + '\n');
+    return;
+  }
+  const c = COMMANDS[name];
+  if (!c) throw new CliError(`unknown command "${name}"; run agent-cli with no arguments for the list`);
+  if (flags.help) { process.stdout.write(c.usage + '\n'); return; }
+  const r = await c.fn(pos, flags, raw);
+  process.stdout.write((flags.json && !r.done ? JSON.stringify(r.data) : r.text) + '\n');
+}
+main().catch((e) => {
+  process.stderr.write('error: ' + (e instanceof CliError ? e.message : (e && e.stack) || e) + '\n');
+  process.exitCode = 2;
+});
